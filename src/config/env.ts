@@ -53,7 +53,7 @@ export const EnvSchema = BaseEnvSchema.superRefine((data, ctx) => {
     const effectiveRedisMode = data.REDIS_MODE ?? "redis";
     if (effectiveRedisMode !== "redis") {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: ["REDIS_MODE"],
         message: 'REDIS_MODE must be "redis" in production',
       });
@@ -65,7 +65,7 @@ export const EnvSchema = BaseEnvSchema.superRefine((data, ctx) => {
       data.GITHUB_WEBHOOK_SECRET === DEV_WEBHOOK_SECRET
     ) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: ["GITHUB_WEBHOOK_SECRET"],
         message:
           "GITHUB_WEBHOOK_SECRET must be explicitly set (>=16 chars, not dev default) in production",
@@ -78,7 +78,7 @@ export const EnvSchema = BaseEnvSchema.superRefine((data, ctx) => {
       data.JWT_SECRET === DEV_JWT_SECRET
     ) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         path: ["JWT_SECRET"],
         message:
           "JWT_SECRET must be explicitly set (>=16 chars, not dev default) in production",
@@ -91,7 +91,7 @@ export const EnvSchema = BaseEnvSchema.superRefine((data, ctx) => {
     (!data.GITHUB_TOKEN || data.GITHUB_TOKEN.trim().length === 0)
   ) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: "custom",
       path: ["GITHUB_TOKEN"],
       message: 'GITHUB_TOKEN is required when GITHUB_MODE is "live"',
     });
@@ -102,7 +102,7 @@ export const EnvSchema = BaseEnvSchema.superRefine((data, ctx) => {
     (!data.ANTHROPIC_API_KEY || data.ANTHROPIC_API_KEY.trim().length === 0)
   ) {
     ctx.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: "custom",
       path: ["ANTHROPIC_API_KEY"],
       message: 'ANTHROPIC_API_KEY is required when ANTHROPIC_MODE is "live"',
     });

@@ -985,14 +985,15 @@ describe("Challenger adversarial & boundary regressions", () => {
       expect(failedRec?.status).toBe("failed");
     }
 
-    // Expired dedup key sweep above threshold (1000)
-    for (let i = 0; i < 1050; i += 1) {
-      expect(await queue.acquireDedup(`exp-${i}`, 0.001)).toBe(true);
+    // Expired dedup key sweep at threshold (1000): insert 1000 keys (size reaches
+    // 1000 without triggering mid-loop sweep), let them expire, then trigger sweep.
+    for (let i = 0; i < 1000; i += 1) {
+      expect(await queue.acquireDedup(`exp-${i}`, 0.05)).toBe(true);
     }
-    await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 80));
     expect(await queue.acquireDedup("sweep-trigger", 60)).toBe(true);
     const dedupSize = (queue as unknown as { dedup: Map<string, number> }).dedup
       .size;
-    expect(dedupSize).toBeLessThan(100);
+    expect(dedupSize).toBe(1);
   });
 });
