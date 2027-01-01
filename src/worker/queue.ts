@@ -104,7 +104,9 @@ async function closeRedisClient(client: Redis): Promise<void> {
 }
 
 const MAX_COMPLETED_JOBS = 1000;
+const MAX_FAILED_JOBS = 1000;
 const DEDUP_SWEEP_BATCH = 1000;
+const REPLAY_MARKER_TTL_SECONDS = 86_400;
 
 class RedisQueueBackend implements QueueBackend {
   private readonly commandRedis: Redis;
@@ -222,7 +224,7 @@ class RedisQueueBackend implements QueueBackend {
                 delay: this.env.QUEUE_BACKOFF_MS,
               },
               removeOnComplete: { count: MAX_COMPLETED_JOBS },
-              removeOnFail: false,
+              removeOnFail: { count: MAX_FAILED_JOBS },
             },
           },
         );
@@ -410,19 +412,28 @@ class RedisQueueBackend implements QueueBackend {
           return { ok: false, reason: "not_replayable", currentStatus: status };
         }
 
-        const inflight = await queue.getJobs(
-          ["waiting", "active", "delayed"],
-          0,
-          -1,
+        const replayMarkerKey = `replayed:${this.env.QUEUE_NAME}:${jobId}`;
+        const claimed = await this.commandRedis.set(
+          replayMarkerKey,
+          "1",
+          "EX",
+          REPLAY_MARKER_TTL_SECONDS,
+          "NX",
         );
-        if (inflight.some((item) => item.data.replayedFromJobId === jobId)) {
+        if (claimed !== "OK") {
           return { ok: false, reason: "not_replayable", currentStatus: "failed" };
         }
 
-        const newJob = await queue.add("webhook", {
-          ...job.data,
-          replayedFromJobId: jobId,
-        });
+        let newJob: Job<WebhookJobPayload, JobExecutionResult>;
+        try {
+          newJob = await queue.add("webhook", {
+            ...job.data,
+            replayedFromJobId: jobId,
+          });
+        } catch (addErr) {
+          await this.commandRedis.del(replayMarkerKey).catch(() => {});
+          throw addErr;
+        }
         await job.remove();
 
         return {
@@ -533,8 +544,10 @@ class InMemoryQueueBackend implements QueueBackend {
   private dedupSweepThreshold = DEDUP_SWEEP_BATCH;
   private readonly jobs = new Map<string, InMemoryJob>();
   private readonly completedJobIds: string[] = [];
+  private readonly failedJobIds: string[] = [];
   private readonly waitingQueue: string[] = [];
   private readonly replayLocks = new Set<string>();
+  private readonly replayedJobIds = new Set<string>();
   private readonly retryTimers = new Set<ReturnType<typeof setTimeout>>();
   private readonly activePromises = new Set<Promise<void>>();
   private nextJobId = 0;
@@ -691,25 +704,25 @@ class InMemoryQueueBackend implements QueueBackend {
         };
       }
 
-      for (const existing of this.jobs.values()) {
-        if (
-          (existing.status === "waiting" ||
-            existing.status === "active" ||
-            existing.status === "delayed") &&
-          existing.data.replayedFromJobId === jobId
-        ) {
-          return {
-            ok: false,
-            reason: "not_replayable",
-            currentStatus: "failed",
-          };
-        }
+      if (this.replayedJobIds.has(jobId)) {
+        return {
+          ok: false,
+          reason: "not_replayable",
+          currentStatus: "failed",
+        };
       }
 
-      const { jobId: newJobId } = await this.enqueue({
-        ...job.data,
-        replayedFromJobId: jobId,
-      });
+      this.replayedJobIds.add(jobId);
+      let newJobId: string;
+      try {
+        ({ jobId: newJobId } = await this.enqueue({
+          ...job.data,
+          replayedFromJobId: jobId,
+        }));
+      } catch (err) {
+        this.replayedJobIds.delete(jobId);
+        throw err;
+      }
       this.jobs.delete(jobId);
 
       return {
@@ -810,6 +823,16 @@ class InMemoryQueueBackend implements QueueBackend {
         job.outcome = "dlq";
         job.latencyMs = Date.now() - startedAt;
         job.finishedAt = new Date().toISOString();
+        this.failedJobIds.push(job.id);
+        while (this.failedJobIds.length > MAX_FAILED_JOBS) {
+          const oldestFailedId = this.failedJobIds.shift();
+          if (oldestFailedId !== undefined) {
+            const candidate = this.jobs.get(oldestFailedId);
+            if (candidate && candidate.status === "failed") {
+              this.jobs.delete(oldestFailedId);
+            }
+          }
+        }
         this.onFinalFailure?.({
           id: job.id,
           data: job.data,

@@ -235,16 +235,6 @@ export function createWebhookRouter(deps: {
 
       let acquired: boolean;
       try {
-        const ready = await queue.ping();
-        if (!ready) {
-          metrics.webhookRejectedTotal.inc({ reason: "redis_unavailable" });
-          metrics.webhookRequestsTotal.inc({
-            event_type: eventType,
-            status: "error",
-          });
-          res.status(503).json({ error: "Queue backend unavailable", traceId });
-          return;
-        }
         acquired = await queue.acquireDedup(deliveryId, env.DEDUP_TTL_SECONDS);
       } catch (err) {
         req.log.error({ err, deliveryId }, "Redis unavailable during dedup");

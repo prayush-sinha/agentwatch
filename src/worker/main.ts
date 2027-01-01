@@ -1,6 +1,7 @@
 import http, { type Server } from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { isAuthorizedMetricsRequest } from "../api/routes/health.js";
 import { loadEnv, type AppEnv } from "../config/env.js";
 import { createLogger } from "../observability/logger.js";
 import { createMetrics } from "../observability/metrics.js";
@@ -58,6 +59,16 @@ export async function startWorkerProcess(envOverride?: AppEnv): Promise<{
     }
 
     if (req.method === "GET" && urlPath === "/metrics") {
+      if (
+        !isAuthorizedMetricsRequest(
+          req.headers.authorization,
+          env.METRICS_TOKEN,
+        )
+      ) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Unauthorized" }));
+        return;
+      }
       void metrics.registry
         .metrics()
         .then((body) => {

@@ -294,12 +294,21 @@ export async function runDiagnosticHarness(
     let rawLogs = "";
     try {
       [changedFiles, rawDiff, rawLogs] = await Promise.all([
-        deps.githubClient.listChangedFiles(repoFullName, input.prNumber),
-        deps.githubClient.fetchPrDiff(repoFullName, input.prNumber),
+        deps.githubClient.listChangedFiles(
+          repoFullName,
+          input.prNumber,
+          controller.signal,
+        ),
+        deps.githubClient.fetchPrDiff(
+          repoFullName,
+          input.prNumber,
+          controller.signal,
+        ),
         deps.githubClient.fetchCheckLogs(
           repoFullName,
           input.checkRunId,
           input.headSha,
+          controller.signal,
         ),
       ]);
     } catch (err) {
@@ -333,6 +342,7 @@ export async function runDiagnosticHarness(
       changedFiles,
       logs,
       githubClient: deps.githubClient,
+      signal: controller.signal,
     };
 
     while (stepsUsed < deps.maxSteps) {

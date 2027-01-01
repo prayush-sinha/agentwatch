@@ -57,7 +57,10 @@ export function createApp(deps: ApiAppDeps): Express {
     createAdminRouter({ queue }),
   );
 
-  app.use("/", createHealthRouter({ queue, metrics }));
+  app.use(
+    "/",
+    createHealthRouter({ queue, metrics, metricsToken: env.METRICS_TOKEN }),
+  );
 
   app.use(
     (err: unknown, req: Request, res: Response, _next: NextFunction) => {

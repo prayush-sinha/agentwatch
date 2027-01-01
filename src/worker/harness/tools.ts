@@ -196,6 +196,7 @@ export interface ToolExecutionContext {
   changedFiles: string[];
   logs: string;
   githubClient: GitHubClient;
+  signal?: AbortSignal;
 }
 
 const GetFileSnippetInputSchema = z.object({
@@ -267,13 +268,23 @@ export async function executeReadOnlyTool(
           startLine + 199,
         );
 
-        const snippet = await ctx.githubClient.fetchFileSnippet(
-          ctx.repoFullName,
-          validation.normalized,
-          startLine,
-          endLine,
-          ctx.headSha,
-        );
+        const snippet =
+          ctx.signal !== undefined
+            ? await ctx.githubClient.fetchFileSnippet(
+                ctx.repoFullName,
+                validation.normalized,
+                startLine,
+                endLine,
+                ctx.headSha,
+                ctx.signal,
+              )
+            : await ctx.githubClient.fetchFileSnippet(
+                ctx.repoFullName,
+                validation.normalized,
+                startLine,
+                endLine,
+                ctx.headSha,
+              );
         return {
           isError: false,
           content: truncateToBudget(snippet, 6_000),

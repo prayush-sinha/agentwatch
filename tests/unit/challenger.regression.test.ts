@@ -18,6 +18,7 @@ import {
   type LlmClient,
 } from "../../src/worker/harness/agentLoop.js";
 import {
+  GitHubRateLimitError,
   LiveGitHubClient,
   MockGitHubClient,
 } from "../../src/worker/harness/githubClient.js";
@@ -32,6 +33,7 @@ import { createJobProcessor } from "../../src/worker/processor.js";
 import {
   createQueueBackend,
   QueueUnavailableError,
+  type QueueBackend,
 } from "../../src/worker/queue.js";
 
 const WEBHOOK_SECRET = "challenger-webhook-secret-16chars";
@@ -995,5 +997,110 @@ describe("Challenger adversarial & boundary regressions", () => {
     const dedupSize = (queue as unknown as { dedup: Map<string, number> }).dedup
       .size;
     expect(dedupSize).toBe(1);
+  });
+
+  it("avoids redundant queue.ping() on webhook hot path and enforces METRICS_TOKEN when configured", async () => {
+    const env = createTestEnv({ METRICS_TOKEN: "metrics-secret-token-123" });
+    const logger = createLogger(env);
+    const metrics = createMetrics();
+    const baseQueue = createQueueBackend(env);
+    cleanups.push(() => baseQueue.close());
+
+    let pingCalls = 0;
+    const spyQueue: QueueBackend = {
+      ping: () => {
+        pingCalls += 1;
+        return baseQueue.ping();
+      },
+      acquireDedup: (id, ttl) => baseQueue.acquireDedup(id, ttl),
+      releaseDedup: (id) => baseQueue.releaseDedup(id),
+      enqueue: (p) => baseQueue.enqueue(p),
+      listJobs: (f) => baseQueue.listJobs(f),
+      getJob: (id) => baseQueue.getJob(id),
+      replayJob: (id) => baseQueue.replayJob(id),
+      getQueueCounts: () => baseQueue.getQueueCounts(),
+      startWorker: (h, c, cb) => baseQueue.startWorker(h, c, cb),
+      close: () => baseQueue.close(),
+    };
+
+    const app = createApp({ env, queue: spyQueue, logger, metrics });
+
+    const body = JSON.stringify({
+      action: "opened",
+      repository: { full_name: "acme/agentwatch" },
+      pull_request: { number: 7, head: { sha: "abc1234" } },
+    });
+    const whRes = await request(app)
+      .post("/webhooks/github")
+      .set("Content-Type", "application/json")
+      .set("X-Hub-Signature-256", signRaw(body))
+      .set("X-GitHub-Event", "pull_request")
+      .set("X-GitHub-Delivery", `no-ping-${randomUUID()}`)
+      .send(body);
+    expect(whRes.status).toBe(202);
+    expect(pingCalls).toBe(0);
+
+    const noAuthMetrics = await request(app).get("/metrics");
+    expect(noAuthMetrics.status).toBe(401);
+
+    const wrongAuthMetrics = await request(app)
+      .get("/metrics")
+      .set("Authorization", "Bearer wrong-token");
+    expect(wrongAuthMetrics.status).toBe(401);
+
+    const okMetrics = await request(app)
+      .get("/metrics")
+      .set("Authorization", "Bearer metrics-secret-token-123");
+    expect(okMetrics.status).toBe(200);
+    expect(okMetrics.text).toContain("agentwatch_webhook_requests_total");
+  });
+
+  it("LiveGitHubClient surfaces GitHubRateLimitError on 429 and enforces AbortSignal/timeout", async () => {
+    const server = http.createServer((req, res) => {
+      if (req.url?.includes("/pulls/429")) {
+        res.writeHead(429, { "Retry-After": "42" });
+        res.end("rate limited");
+        return;
+      }
+      if (req.url?.includes("/pulls/999")) {
+        // Never responds to verify per-request timeout / AbortSignal cancellation
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end("[]");
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(
+      () =>
+        new Promise<void>((resolve) => {
+          server.closeAllConnections();
+          server.close(() => resolve());
+        }),
+    );
+
+    const addr = server.address();
+    if (!addr || typeof addr === "string") {
+      throw new Error("Expected TCP server address");
+    }
+    const client = new LiveGitHubClient(
+      "gh-test-token",
+      `http://127.0.0.1:${addr.port}`,
+      150,
+    );
+
+    let rateErr: unknown;
+    try {
+      await client.fetchPrDiff("acme/repo", 429);
+    } catch (err) {
+      rateErr = err;
+    }
+    expect(rateErr).toBeInstanceOf(GitHubRateLimitError);
+    expect((rateErr as GitHubRateLimitError).status).toBe(429);
+    expect((rateErr as GitHubRateLimitError).retryAfterSeconds).toBe(42);
+
+    const startedAt = Date.now();
+    await expect(client.fetchPrDiff("acme/repo", 999)).rejects.toThrow();
+    expect(Date.now() - startedAt).toBeLessThan(1500);
   });
 });

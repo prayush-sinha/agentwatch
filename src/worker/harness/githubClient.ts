@@ -1,11 +1,27 @@
 import type { AppEnv } from "../../config/env.js";
 
+export class GitHubRateLimitError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number,
+    public readonly retryAfterSeconds?: number,
+  ) {
+    super(message);
+    this.name = "GitHubRateLimitError";
+  }
+}
+
 export interface GitHubClient {
-  fetchPrDiff(repoFullName: string, prNumber?: number): Promise<string>;
+  fetchPrDiff(
+    repoFullName: string,
+    prNumber?: number,
+    signal?: AbortSignal,
+  ): Promise<string>;
   fetchCheckLogs(
     repoFullName: string,
     checkRunId?: number,
     headSha?: string,
+    signal?: AbortSignal,
   ): Promise<string>;
   fetchFileSnippet(
     repoFullName: string,
@@ -13,12 +29,18 @@ export interface GitHubClient {
     startLine: number,
     endLine: number,
     ref?: string,
+    signal?: AbortSignal,
   ): Promise<string>;
-  listChangedFiles(repoFullName: string, prNumber?: number): Promise<string[]>;
+  listChangedFiles(
+    repoFullName: string,
+    prNumber?: number,
+    signal?: AbortSignal,
+  ): Promise<string[]>;
   postDiagnosticComment(
     repoFullName: string,
     prNumber: number,
     body: string,
+    signal?: AbortSignal,
   ): Promise<void>;
 }
 
@@ -146,6 +168,7 @@ export class LiveGitHubClient implements GitHubClient {
   constructor(
     private readonly token: string,
     private readonly baseUrl = "https://api.github.com",
+    private readonly requestTimeoutMs = 10_000,
   ) {}
 
   private async request(
@@ -167,15 +190,40 @@ export class LiveGitHubClient implements GitHubClient {
       headers["Content-Type"] = "application/json";
     }
 
+    const timeoutSignal = AbortSignal.timeout(this.requestTimeoutMs);
+    const signal = options?.signal
+      ? AbortSignal.any([options.signal, timeoutSignal])
+      : timeoutSignal;
+
     const res = await fetch(`${this.baseUrl}${apiPath}`, {
       method: options?.method ?? "GET",
       headers,
       body: options?.body,
-      signal: options?.signal,
+      signal,
     });
 
     if (!res.ok) {
       const detail = await res.text().catch(() => "");
+      const remaining = res.headers.get("x-ratelimit-remaining");
+      if (res.status === 429 || (res.status === 403 && remaining === "0")) {
+        const retryAfterHeader = res.headers.get("retry-after");
+        const resetHeader = res.headers.get("x-ratelimit-reset");
+        let retryAfterSeconds: number | undefined;
+        if (retryAfterHeader && /^\d+$/.test(retryAfterHeader.trim())) {
+          retryAfterSeconds = Number.parseInt(retryAfterHeader.trim(), 10);
+        } else if (resetHeader && /^\d+$/.test(resetHeader.trim())) {
+          retryAfterSeconds = Math.max(
+            0,
+            Number.parseInt(resetHeader.trim(), 10) -
+              Math.floor(Date.now() / 1000),
+          );
+        }
+        throw new GitHubRateLimitError(
+          `GitHub API rate limit exceeded (${res.status}) on ${apiPath}${retryAfterSeconds !== undefined ? `; retry after ${retryAfterSeconds}s` : ""}`,
+          res.status,
+          retryAfterSeconds,
+        );
+      }
       throw new Error(
         `GitHub API ${options?.method ?? "GET"} ${apiPath} failed (${res.status}): ${detail.slice(0, 200)}`,
       );
@@ -184,11 +232,15 @@ export class LiveGitHubClient implements GitHubClient {
     return res;
   }
 
-  async fetchPrDiff(repoFullName: string, prNumber?: number): Promise<string> {
+  async fetchPrDiff(
+    repoFullName: string,
+    prNumber?: number,
+    signal?: AbortSignal,
+  ): Promise<string> {
     if (!prNumber) return "";
     const res = await this.request(
       `/repos/${repoFullName}/pulls/${prNumber}`,
-      { accept: "application/vnd.github.diff" },
+      { accept: "application/vnd.github.diff", signal },
     );
     return res.text();
   }
@@ -197,10 +249,12 @@ export class LiveGitHubClient implements GitHubClient {
     repoFullName: string,
     checkRunId?: number,
     headSha?: string,
+    signal?: AbortSignal,
   ): Promise<string> {
     if (checkRunId) {
       const runRes = await this.request(
         `/repos/${repoFullName}/check-runs/${checkRunId}`,
+        { signal },
       );
       const runData = (await runRes.json()) as {
         name?: string;
@@ -209,6 +263,7 @@ export class LiveGitHubClient implements GitHubClient {
       };
       const annRes = await this.request(
         `/repos/${repoFullName}/check-runs/${checkRunId}/annotations?per_page=50`,
+        { signal },
       );
       const annotations = (await annRes.json()) as Array<{
         path?: string;
@@ -233,6 +288,7 @@ export class LiveGitHubClient implements GitHubClient {
     if (headSha) {
       const listRes = await this.request(
         `/repos/${repoFullName}/commits/${encodeURIComponent(headSha)}/check-runs?per_page=20`,
+        { signal },
       );
       const payload = (await listRes.json()) as {
         check_runs?: Array<{
@@ -268,6 +324,7 @@ export class LiveGitHubClient implements GitHubClient {
     startLine: number,
     endLine: number,
     ref?: string,
+    signal?: AbortSignal,
   ): Promise<string> {
     const encodedPath = filePath
       .split("/")
@@ -276,7 +333,7 @@ export class LiveGitHubClient implements GitHubClient {
     const query = ref ? `?ref=${encodeURIComponent(ref)}` : "";
     const res = await this.request(
       `/repos/${repoFullName}/contents/${encodedPath}${query}`,
-      { accept: "application/vnd.github.raw+json" },
+      { accept: "application/vnd.github.raw+json", signal },
     );
     const content = await res.text();
     const lines = content.split(/\r?\n/);
@@ -295,10 +352,12 @@ export class LiveGitHubClient implements GitHubClient {
   async listChangedFiles(
     repoFullName: string,
     prNumber?: number,
+    signal?: AbortSignal,
   ): Promise<string[]> {
     if (!prNumber) return [];
     const res = await this.request(
       `/repos/${repoFullName}/pulls/${prNumber}/files?per_page=100`,
+      { signal },
     );
     const files = (await res.json()) as Array<{ filename: string }>;
     return files.map((f) => f.filename);
@@ -308,12 +367,14 @@ export class LiveGitHubClient implements GitHubClient {
     repoFullName: string,
     prNumber: number,
     body: string,
+    signal?: AbortSignal,
   ): Promise<void> {
     await this.request(
       `/repos/${repoFullName}/issues/${prNumber}/comments`,
       {
         method: "POST",
         body: JSON.stringify({ body }),
+        signal,
       },
     );
   }

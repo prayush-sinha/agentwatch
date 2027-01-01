@@ -1,12 +1,26 @@
+import { timingSafeEqual } from "node:crypto";
 import { Router } from "express";
 import type { AppMetrics } from "../../observability/metrics.js";
 import type { QueueBackend } from "../../worker/queue.js";
 
+export function isAuthorizedMetricsRequest(
+  authHeader: string | undefined,
+  metricsToken: string | undefined,
+): boolean {
+  if (!metricsToken) return true;
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return false;
+  const provided = Buffer.from(authHeader.slice("Bearer ".length), "utf8");
+  const expected = Buffer.from(metricsToken, "utf8");
+  if (provided.length !== expected.length) return false;
+  return timingSafeEqual(provided, expected);
+}
+
 export function createHealthRouter(deps: {
   queue: QueueBackend;
   metrics: AppMetrics;
+  metricsToken?: string;
 }): Router {
-  const { queue, metrics } = deps;
+  const { queue, metrics, metricsToken } = deps;
   const router = Router();
 
   router.get("/health", (_req, res) => {
@@ -30,7 +44,12 @@ export function createHealthRouter(deps: {
     res.status(503).json({ status: "not_ready", redis: "unavailable" });
   });
 
-  router.get("/metrics", async (_req, res, next) => {
+  router.get("/metrics", async (req, res, next) => {
+    if (!isAuthorizedMetricsRequest(req.header("authorization"), metricsToken)) {
+      res.status(401).json({ error: "Unauthorized", traceId: req.traceId });
+      return;
+    }
+
     try {
       try {
         const counts = await queue.getQueueCounts();

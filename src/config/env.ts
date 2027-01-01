@@ -24,6 +24,7 @@ const BaseEnvSchema = z.object({
   REDIS_URL: z.string().min(1).optional(),
   GITHUB_WEBHOOK_SECRET: z.string().min(1).optional(),
   JWT_SECRET: z.string().min(16).optional(),
+  METRICS_TOKEN: OptionalSecretSchema,
   GITHUB_MODE: z.enum(["mock", "live"]).default("mock"),
   GITHUB_TOKEN: OptionalSecretSchema,
   ANTHROPIC_MODE: z.enum(["mock", "live"]).default("mock"),
